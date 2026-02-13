@@ -12,8 +12,11 @@ import io
 import cairosvg
 from PIL import Image
 
-ICON_SIZE = 18
-SVG_DIR = os.path.expanduser("~/Downloads")
+ICON_SIZE = 20
+SVG_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "test"
+)
 OUTPUT_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "src", "icons.h"
@@ -21,18 +24,17 @@ OUTPUT_FILE = os.path.join(
 
 # Map of C variable name -> SVG filename (without path)
 ICONS = {
-    "icon_tram":           "tram_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
-    "icon_train":          "train_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
-    "icon_sunny":          "sunny_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
-    "icon_cloud":          "cloud_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
-    "icon_partly_cloudy":  "partly_cloudy_day_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
-    "icon_rainy":          "rainy_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
-    "icon_thunderstorm":   "thunderstorm_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
-    "icon_snowy":          "weather_snowy_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
-    "icon_foggy":          "foggy_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
-    "icon_air":            "air_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
-    "icon_plant":          "potted_plant_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
-    "icon_heart":          "heart_smile_18dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
+    "icon_tram":           "tram_20dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
+    "icon_sunny":          "clear_day_20dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
+    "icon_cloud":          "cloud_20dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
+    "icon_partly_cloudy":  "partly_cloudy_day_20dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
+    "icon_rainy":          "rainy_20dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
+    "icon_thunderstorm":   "rainy_20dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
+    "icon_snowy":          "weather_snowy_20dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
+    "icon_foggy":          "foggy_20dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
+    "icon_air":            "air_20dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
+    "icon_plant":          "potted_plant_20dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
+    "icon_heart":          "heart_smile_20dp_000000_FILL0_wght400_GRAD0_opsz20.svg",
 }
 
 

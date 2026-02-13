@@ -18,11 +18,12 @@
 // ── Icon Bitmaps (18x18, converted from SVG) ───────────────────────────────
 #include "icons.h"
 
-// ── Fonts (custom-generated Helvetica at sizes tuned for 128px display) ──────
-#include "Helvetica7pt7b.h"       // body text
-#include "HelveticaBold7pt7b.h"   // clock (body-size bold)
-#include "HelveticaBold9pt7b.h"   // section titles
-#include "HelveticaBold14pt7b.h"  // big numbers (tram min, temperature)
+// ── Fonts ────────────────────────────────────────────────────────────────────
+#include "04B_30_10pt7b.h"          // titles (04B_30 10pt)
+#include "04B_30_7pt7b.h"           // clock (04B_30 7pt, ~30% smaller)
+#include "RobotoMono6pt7b.h"        // body text (RobotoMono Regular 6pt)
+#include "RobotoMonoBold10pt7b.h"   // unused (kept for compatibility)
+#include "RobotoMonoBold12pt7b.h"   // big numbers (bold 12pt)
 
 // ── Credentials (WiFi + API keys) ───────────────────────────────────────────
 #include "credentials.h"
@@ -95,10 +96,8 @@ struct TramData {
 WeatherData currentWeather;
 TramData    currentTram;
 
-// ── Tracked regions for targeted partial refresh ────────────────────────────
+// ── Tracked layout values ───────────────────────────────────────────────────
 int clockTopY   = 0;   // Y where clock section starts (divider line)
-int tramBodyY   = 0;   // Y where tram body (numbers) starts
-int tramBodyEnd = 0;   // Y where tram body ends (before divider)
 
 // ── WiFi Connection ─────────────────────────────────────────────────────────
 void connectWiFi() {
@@ -214,12 +213,12 @@ bool fetchWeather(WeatherData& w) {
 
     Serial.printf("  Current: %s (id=%d) %.1f°C\n", w.description.c_str(), w.weatherId, w.temp);
 
-    // 2) 5-day/3-hour forecast for daily min/max and rain prediction
-    String forecastUrl = "http://api.openweathermap.org/data/2.5/forecast"
+    // 2) OneCall API 3.0 for daily forecast (includes daily high/low and rain)
+    String forecastUrl = "http://api.openweathermap.org/data/3.0/onecall"
                          "?lat=" + String(LAT, 3) +
                          "&lon=" + String(LON, 3) +
                          "&units=" + String(UNITS) +
-                         "&cnt=16" +  // 16 entries = 48 hours
+                         "&exclude=minutely,alerts" +
                          "&appid=" + String(OWM_API_KEY);
 
     Serial.println("Fetching forecast...");
@@ -233,79 +232,51 @@ bool fetchWeather(WeatherData& w) {
 
         JsonDocument fdoc;
         if (!deserializeJson(fdoc, forecastPayload)) {
-            JsonArray list = fdoc["list"].as<JsonArray>();
+            // Get today's daily forecast (index 0)
+            JsonObject today = fdoc["daily"][0];
+            w.dailyMin = today["temp"]["min"].as<float>();
+            w.dailyMax = today["temp"]["max"].as<float>();
 
-            // Get today's date to filter forecast entries
-            struct tm timeinfo;
-            getLocalTime(&timeinfo, 1000);
-            int today = timeinfo.tm_mday;
-
-            float dayMin = 999.0;
-            float dayMax = -999.0;
+            // Rain prediction from hourly forecast
+            JsonArray hourly = fdoc["hourly"].as<JsonArray>();
             bool foundRain = false;
             int rainInHours = -1;
-            float rainAmount = 0.0;  // mm/3h for intensity classification
-            int entryIdx = 0;
+            float rainAmount = 0.0;
 
-            for (JsonObject entry : list) {
-                float tMin = entry["main"]["temp_min"].as<float>();
-                float tMax = entry["main"]["temp_max"].as<float>();
-                int dt = entry["dt"].as<int>();
-
-                // Convert unix timestamp to local day
-                time_t t = (time_t)dt;
-                struct tm entryTime;
-                localtime_r(&t, &entryTime);
-
-                if (entryTime.tm_mday == today) {
-                    if (tMin < dayMin) dayMin = tMin;
-                    if (tMax > dayMax) dayMax = tMax;
-                }
-
-                // Also include current temp in today's range
-                if (entryIdx == 0) {
-                    if (w.temp < dayMin) dayMin = w.temp;
-                    if (w.temp > dayMax) dayMax = w.temp;
-                }
-
-                // Rain prediction: check rain.3h (mm) and pop (probability 0-1)
-                if (!foundRain) {
-                    float rain3h = 0.0;
-                    if (entry.containsKey("rain") && entry["rain"].containsKey("3h")) {
-                        rain3h = entry["rain"]["3h"].as<float>();
-                    }
-                    float pop = 0.0;
-                    if (entry.containsKey("pop")) {
-                        pop = entry["pop"].as<float>();
+            // Check if it's currently raining
+            if (w.weatherId >= 200 && w.weatherId < 600) {
+                w.rainForecast = "Raining now";
+            } else {
+                // Check next 48 hours for rain
+                int hourIdx = 0;
+                for (JsonObject hour : hourly) {
+                    if (hourIdx >= 48) break;  // only check 48 hours ahead
+                    
+                    float pop = hour["pop"].as<float>();  // probability of precipitation
+                    float rain1h = 0.0;
+                    if (hour.containsKey("rain") && hour["rain"].containsKey("1h")) {
+                        rain1h = hour["rain"]["1h"].as<float>();
                     }
 
                     // Rain if actual precipitation > 0 or probability >= 30%
-                    if (rain3h > 0.0 || pop >= 0.3) {
+                    if (rain1h > 0.0 || pop >= 0.3) {
                         foundRain = true;
-                        rainInHours = (entryIdx + 1) * 3;  // each entry is 3h
-                        rainAmount = rain3h;
+                        rainInHours = hourIdx + 1;
+                        rainAmount = rain1h;
+                        break;
                     }
+                    hourIdx++;
                 }
-                entryIdx++;
-            }
 
-            if (dayMin < 900) w.dailyMin = dayMin;
-            else w.dailyMin = w.temp;
-            if (dayMax > -900) w.dailyMax = dayMax;
-            else w.dailyMax = w.temp;
-
-            // Rain forecast string with intensity
-            // rain.3h: light < 2.5mm/3h, moderate 2.5-7.5, heavy > 7.5
-            if (w.weatherId >= 200 && w.weatherId < 600) {
-                w.rainForecast = "Raining now";
-            } else if (foundRain) {
-                String intensity;
-                if (rainAmount > 7.5)      intensity = "heavy-rain";
-                else if (rainAmount > 2.5) intensity = "mod-rain";
-                else                       intensity = "light-rain";
-                w.rainForecast = intensity + " ~" + String(rainInHours) + "h";
-            } else {
-                w.rainForecast = "No rain 48h";
+                if (foundRain) {
+                    String intensity;
+                    if (rainAmount > 7.5)      intensity = "heavy-rain";
+                    else if (rainAmount > 2.5) intensity = "mod-rain";
+                    else                       intensity = "light-rain";
+                    w.rainForecast = intensity + " ~" + String(rainInHours) + "h";
+                } else {
+                    w.rainForecast = "No rain 48h";
+                }
             }
 
             Serial.printf("  Daily: %.0f-%.0f°C | %s\n",
@@ -450,7 +421,7 @@ const unsigned char* getWeatherIcon(int weatherId) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  E-INK RENDERING (Helvetica fonts, partial refresh support)
+//  E-INK RENDERING (mixed Roboto fonts, partial refresh)
 // ═══════════════════════════════════════════════════════════════════════════
 
 // Helper: get pixel width of a string with current font settings
@@ -463,26 +434,32 @@ int16_t getTextWidth(const char* text) {
 
 // Draw all content onto the display buffer (called inside firstPage/nextPage)
 void drawContent() {
-    display.fillScreen(GxEPD_WHITE);
-    display.setTextColor(GxEPD_BLACK);
+    display.fillScreen(GxEPD_BLACK);
+    display.setTextColor(GxEPD_WHITE);
     display.setTextSize(1);
 
-    // Clock pinned at bottom — smaller (body-size bold)
+    // Clock pinned at bottom (04B_30 7pt)
     const int clockHeight = 18;
     const int clockTop = DISPLAY_H - clockHeight;
     clockTopY = clockTop;
 
-    const int sectionPad = 8;   // padding after divider
-    const int preDivider = 6;   // padding before divider
+    const int sectionPad = 5;   // padding after divider
+    const int preDivider = 3;   // padding before divider
 
-    int y = 6;  // top margin
+    int y = 10;  // top margin (increased from 4)
 
     // ── SECTION 1: TRAM 17 ─────────────────────────────────────────
-    display.drawBitmap(4, y, icon_tram, ICON_W, ICON_H, GxEPD_BLACK);
-    display.setFont(&HelveticaBold9pt8b);
-    display.setCursor(26, y + 14);
-    display.print("Tram 17");
-    y += 22;
+    // Center icon + title across full width
+    const char* tramTitle = "Tram17";
+    display.setFont(&B30_10pt8b);  // 04B_30 font for titles
+    int16_t titleW = getTextWidth(tramTitle);
+    int totalWidth = ICON_W + 4 + titleW;  // icon + gap + title
+    int startX = (DISPLAY_W - totalWidth) / 2;
+    
+    display.drawBitmap(startX, y, icon_tram, ICON_W, ICON_H, GxEPD_WHITE);
+    display.setCursor(startX + ICON_W + 4, y + 14);
+    display.print(tramTitle);
+    y += 26;  // increased padding after title
 
     if (currentTram.valid && currentTram.count > 0) {
         // Skip departures with 0 min — find first with > 0
@@ -495,142 +472,206 @@ void drawContent() {
         }
 
         // "Next in" label
-        display.setFont(&Helvetica7pt8b);
-        display.setCursor(8, y + 10);
+        display.setFont(&RobotoMono_Regular6pt8b);
+        display.setCursor(16, y + 8);  // moved right from 8
         display.print("Next in");
-        y += 14;
 
-        tramBodyY = y;  // record start of tram numbers region
+        // Save Y position for first right-side departure (align with "Next in")
+        int firstRightY = y + 8;
+        y += 12;
 
         // Big minutes for primary departure
         int firstMin = currentTram.departures[primaryIdx].minutesAway;
         char minBuf[8];
         snprintf(minBuf, sizeof(minBuf), "%d", firstMin);
 
-        display.setFont(&HelveticaBold14pt8b);
-        display.setCursor(4, y + 22);
+        display.setFont(&RobotoMono_Bold12pt8b);
+        display.setCursor(16, y + 22);  // moved right from 4
         display.print(minBuf);
 
         int16_t numW = getTextWidth(minBuf);
 
         // "min" label next to big number
-        display.setFont(&Helvetica7pt8b);
-        display.setCursor(4 + numW + 4, y + 16);
+        display.setFont(&RobotoMono_Regular6pt8b);
+        display.setCursor(16 + numW + 4, y + 14);  // adjusted for new position
         display.print("min");
 
-        // Remaining departures stacked on right
-        int rightX = 80;
-        int rightY = y + 2;
-        for (int i = primaryIdx + 1; i < currentTram.count && i < primaryIdx + 4; i++) {
-            display.setFont(&Helvetica7pt8b);
-            display.setCursor(rightX, rightY + 10);
-            char depBuf[12];
-            snprintf(depBuf, sizeof(depBuf), "%d min", currentTram.departures[i].minutesAway);
-            display.print(depBuf);
-            rightY += 13;
+        // Calculate big number height and positioning
+        int bigNumHeight = 28;  // approx height of the big number
+        int bigNumBottom = y + 22;  // baseline of big number
+
+        // Display 3 following departures on right side
+        // Bottom-align with the big number
+        int rightX = 74;
+        int departuresToShow = min(3, currentTram.count - primaryIdx - 1);
+        
+        if (departuresToShow > 0) {
+            // Calculate starting Y so that the last item aligns with big number bottom
+            int itemHeight = 11;  // height per item including spacing
+            int totalItemsHeight = departuresToShow * itemHeight - 2;  // remove extra spacing from last item
+            int rightStartY = bigNumBottom - totalItemsHeight + 8;  // +8 for baseline offset
+            
+            // Draw vertical dashed line separator between big number and right-side times
+            int dashLineX = 68;
+            int dashStart = rightStartY - 5;
+            int dashEnd = bigNumBottom + 2;
+            // Draw dashes (4px on, 3px off pattern)
+            for (int dy = dashStart; dy < dashEnd; dy += 7) {
+                display.drawLine(dashLineX, dy, dashLineX, min(dy + 4, dashEnd), GxEPD_WHITE);
+            }
+            
+            int rightY = rightStartY;
+            for (int i = 0; i < departuresToShow; i++) {
+                int idx = primaryIdx + 1 + i;
+                display.setFont(&RobotoMono_Regular6pt8b);
+                display.setCursor(rightX, rightY);
+                char depBuf[12];
+                snprintf(depBuf, sizeof(depBuf), "%d min", currentTram.departures[idx].minutesAway);
+                display.print(depBuf);
+                rightY += itemHeight;
+            }
         }
 
         y += 30;
-        tramBodyEnd = y;  // record end of tram numbers region
     } else {
-        display.setFont(&Helvetica7pt8b);
-        display.setCursor(4, y + 10);
+        display.setFont(&RobotoMono_Regular6pt8b);
+        display.setCursor(4, y + 8);
         display.print("No departures");
-        y += 16;
-        tramBodyY = y;
-        tramBodyEnd = y;
+        y += 14;
     }
 
-    // Divider
-    y += preDivider;
-    display.drawLine(0, y, DISPLAY_W, y, GxEPD_BLACK);
-    y += sectionPad;
+    y += 10;  // section spacing (increased from 6)
 
     // ── SECTION 2: WEATHER ──────────────────────────────────────────
+    // Center icon + title across full width
     const unsigned char* wIcon = currentWeather.valid
         ? getWeatherIcon(currentWeather.weatherId) : icon_sunny;
-    display.drawBitmap(4, y, wIcon, ICON_W, ICON_H, GxEPD_BLACK);
-    display.setFont(&HelveticaBold9pt8b);
-    display.setCursor(26, y + 14);
-    display.print("Weather");
-    y += 22;
+    const char* weatherTitle = "Clima";
+    display.setFont(&B30_10pt8b);  // 04B_30 font for titles
+    int16_t weatherTitleW = getTextWidth(weatherTitle);
+    int weatherTotalWidth = ICON_W + 4 + weatherTitleW;
+    int weatherStartX = (DISPLAY_W - weatherTotalWidth) / 2;
+    
+    display.drawBitmap(weatherStartX, y, wIcon, ICON_W, ICON_H, GxEPD_WHITE);
+    display.setCursor(weatherStartX + ICON_W + 4, y + 14);
+    display.print(weatherTitle);
+    y += 26;  // increased padding after title
 
     if (currentWeather.valid) {
         // Condition label centered
         String label = weatherLabel(currentWeather.condition);
-        display.setFont(&Helvetica7pt8b);
+        display.setFont(&RobotoMono_Regular6pt8b);
         int16_t labelW = getTextWidth(label.c_str());
-        display.setCursor((DISPLAY_W - labelW) / 2, y + 10);
+        display.setCursor((DISPLAY_W - labelW) / 2, y + 8);
         display.print(label);
-        y += 15;
+        y += 12;
 
-        // Big temperature
+        // Big temperature - calculate width for centering
         char tempBuf[8];
         snprintf(tempBuf, sizeof(tempBuf), "%.0f", currentWeather.temp);
 
-        display.setFont(&HelveticaBold14pt8b);
-        display.setCursor(4, y + 22);
+        display.setFont(&RobotoMono_Bold12pt8b);
+        int16_t tempNumW = getTextWidth(tempBuf);
+        
+        // Calculate °C width
+        display.setFont(&RobotoMono_Regular6pt8b);
+        int16_t degreeW = getTextWidth(" C") + 8;  // approximate degree symbol width
+        
+        // Calculate H/L text width
+        char hlBuf[12];
+        snprintf(hlBuf, sizeof(hlBuf), "H:%.0f", currentWeather.dailyMax);
+        int16_t hTextW = getTextWidth(hlBuf);
+        snprintf(hlBuf, sizeof(hlBuf), "L:%.0f", currentWeather.dailyMin);
+        int16_t lTextW = getTextWidth(hlBuf);
+        int16_t hlMaxW = max(hTextW, lTextW);
+        
+        // Total width: temp number + °C + gap + H/L column
+        int tempTotalW = tempNumW + degreeW + 8 + hlMaxW;
+        int tempStartX = (DISPLAY_W - tempTotalW) / 2;
+        
+        // Draw temperature
+        display.setFont(&RobotoMono_Bold12pt8b);
+        display.setCursor(tempStartX, y + 22);
         display.print(tempBuf);
 
-        int16_t tempW = getTextWidth(tempBuf);
-
-        // °C after temperature (with space)
-        display.setFont(&Helvetica7pt8b);
-        display.setCursor(4 + tempW + 5, y + 12);
+        // °C after temperature
+        display.setFont(&RobotoMono_Regular6pt8b);
+        display.setCursor(tempStartX + tempNumW + 5, y + 10);
         display.print((char)176);  // degree symbol
         display.print("C");
 
-        // H/L on right side
-        display.setFont(&Helvetica7pt8b);
-        char hlBuf[12];
+        // H/L on right of temperature
+        int hlX = tempStartX + tempNumW + degreeW + 8;
+        display.setFont(&RobotoMono_Regular6pt8b);
         snprintf(hlBuf, sizeof(hlBuf), "H:%.0f", currentWeather.dailyMax);
-        display.setCursor(82, y + 8);
+        display.setCursor(hlX, y + 8);
         display.print(hlBuf);
         snprintf(hlBuf, sizeof(hlBuf), "L:%.0f", currentWeather.dailyMin);
-        display.setCursor(82, y + 22);
+        display.setCursor(hlX, y + 20);
         display.print(hlBuf);
 
-        y += 28;
+        y += 26;
 
-        // Wind speed
-        display.setFont(&Helvetica7pt8b);
-        display.setCursor(4, y + 10);
-        display.printf("Wind: %.1f m/s", currentWeather.windSpeed);
-        y += 14;
+        // Wind speed - centered with icon
+        char windBuf[20];
+        snprintf(windBuf, sizeof(windBuf), "%.1f m/s", currentWeather.windSpeed);
+        display.setFont(&RobotoMono_Regular6pt8b);
+        int16_t windTextW = getTextWidth(windBuf);
+        int windTotalW = ICON_W + 4 + windTextW;
+        int windStartX = (DISPLAY_W - windTotalW) / 2;
+        
+        display.drawBitmap(windStartX, y + 1, icon_air, ICON_W, ICON_H, GxEPD_WHITE);
+        display.setCursor(windStartX + ICON_W + 4, y + 12);
+        display.print(windBuf);
+        y += 20;
 
-        // Rain forecast with intensity
-        if (currentWeather.rainForecast.length() > 0) {
-            display.drawBitmap(4, y + 1, icon_rainy, ICON_W, ICON_H, GxEPD_BLACK);
-            display.setFont(&Helvetica7pt8b);
-            display.setCursor(26, y + 13);
+        // Rain forecast with intensity - only show if rain data exists
+        if (currentWeather.rainForecast.length() > 0 && 
+            currentWeather.rainForecast != "No rain 48h") {
+            display.setFont(&RobotoMono_Regular6pt8b);
+            int16_t rainTextW = getTextWidth(currentWeather.rainForecast.c_str());
+            int rainTotalW = ICON_W + 4 + rainTextW;
+            int rainStartX = (DISPLAY_W - rainTotalW) / 2;
+            
+            display.drawBitmap(rainStartX, y + 1, icon_rainy, ICON_W, ICON_H, GxEPD_WHITE);
+            display.setCursor(rainStartX + ICON_W + 4, y + 12);
             display.print(currentWeather.rainForecast);
             y += 22;
         } else {
             y += 4;
         }
     } else {
-        display.setFont(&Helvetica7pt8b);
-        display.setCursor(4, y + 10);
+        display.setFont(&RobotoMono_Regular6pt8b);
+        display.setCursor(4, y + 8);
         display.print("No weather data");
-        y += 16;
+        y += 14;
     }
 
-    // Divider
-    y += preDivider;
-    display.drawLine(0, y, DISPLAY_W, y, GxEPD_BLACK);
-    y += sectionPad;
+    y += 10;  // section spacing (increased from 6)
 
     // ── SECTION 3: PLANTAS ──────────────────────────────────────────
-    display.drawBitmap(4, y, icon_plant, ICON_W, ICON_H, GxEPD_BLACK);
-    display.setFont(&HelveticaBold9pt8b);
-    display.setCursor(26, y + 14);
-    display.print("Plantas");
+    // Center icon + title across full width
+    const char* plantTitle = "Plants";
+    display.setFont(&B30_10pt8b);  // 04B_30 font for titles
+    int16_t plantTitleW = getTextWidth(plantTitle);
+    int plantTotalWidth = ICON_W + 4 + plantTitleW;
+    int plantStartX = (DISPLAY_W - plantTotalWidth) / 2;
+    
+    display.drawBitmap(plantStartX, y, icon_plant, ICON_W, ICON_H, GxEPD_WHITE);
+    display.setCursor(plantStartX + ICON_W + 4, y + 14);
+    display.print(plantTitle);
 
-    y += 22;
-    display.drawBitmap(4, y + 1, icon_heart, ICON_W, ICON_H, GxEPD_BLACK);
-    display.setFont(&Helvetica7pt8b);
-    display.setCursor(26, y + 13);
-    display.print("All happy!");
+    y += 26;  // increased padding after title
+    // Center "All happy!" with heart icon
+    const char* happyText = "All happy!";
+    display.setFont(&RobotoMono_Regular6pt8b);
+    int16_t happyTextW = getTextWidth(happyText);
+    int happyTotalW = ICON_W + 4 + happyTextW;
+    int happyStartX = (DISPLAY_W - happyTotalW) / 2;
+    
+    display.drawBitmap(happyStartX, y + 1, icon_heart, ICON_W, ICON_H, GxEPD_WHITE);
+    display.setCursor(happyStartX + ICON_W + 4, y + 12);
+    display.print(happyText);
 
     // ── BOTTOM: CURRENT TIME (pinned to bottom) ─────────────────────
     int nowH, nowM;
@@ -638,10 +679,9 @@ void drawContent() {
         char timeBuf[6];
         snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", nowH, nowM);
 
-        display.drawLine(0, clockTop, DISPLAY_W, clockTop, GxEPD_BLACK);
-        display.setFont(&HelveticaBold7pt8b);
+        display.setFont(&B30_7pt8b);
         int16_t timeW = getTextWidth(timeBuf);
-        display.setCursor((DISPLAY_W - timeW) / 2, clockTop + 14);
+        display.setCursor((DISPLAY_W - timeW) / 2, clockTop + 12);
         display.print(timeBuf);
     }
 }
@@ -657,7 +697,7 @@ void drawDisplayFull() {
     Serial.println("Display updated (full refresh).");
 }
 
-// Partial refresh (no flashing — smooth update)
+// Partial refresh (no flashing — smooth update, full screen)
 void drawDisplayPartial() {
     display.setPartialWindow(0, 0, DISPLAY_W, DISPLAY_H);
     display.firstPage();
@@ -666,41 +706,6 @@ void drawDisplayPartial() {
     } while (display.nextPage());
     partialRefreshCount++;
     Serial.printf("Display updated (partial refresh #%d).\n", partialRefreshCount);
-}
-
-// Targeted partial refresh — only redraw tram numbers region + clock region
-// Reduces ghosting by minimizing the number of pixels that get partial-refreshed
-void drawDisplayTargeted() {
-    // First, do a full drawContent into the internal buffer to get updated values
-    // We need to render the full content so the buffer is correct, but only
-    // push the changed regions to the display.
-
-    // Region 1: Tram numbers area
-    // GxEPD2 requires y and h to be multiples of 8 for partial window
-    int tramY = tramBodyY & ~7;  // round down to multiple of 8
-    int tramH = ((tramBodyEnd - tramY) + 7) & ~7;  // round up to multiple of 8
-    if (tramH < 8) tramH = 8;
-
-    display.setPartialWindow(0, tramY, DISPLAY_W, tramH);
-    display.firstPage();
-    do {
-        drawContent();
-    } while (display.nextPage());
-
-    // Region 2: Clock area (from divider line to bottom)
-    int clockY = clockTopY & ~7;
-    int clockH = ((DISPLAY_H - clockY) + 7) & ~7;
-    if (clockH < 8) clockH = 8;
-
-    display.setPartialWindow(0, clockY, DISPLAY_W, clockH);
-    display.firstPage();
-    do {
-        drawContent();
-    } while (display.nextPage());
-
-    partialRefreshCount++;
-    Serial.printf("Display updated (targeted partial #%d, tram@%d+%d, clock@%d+%d).\n",
-        partialRefreshCount, tramY, tramH, clockY, clockH);
 }
 
 // ── Setup ───────────────────────────────────────────────────────────────────
@@ -722,9 +727,9 @@ void setup() {
     display.setFullWindow();
     display.firstPage();
     do {
-        display.fillScreen(GxEPD_WHITE);
-        display.setTextColor(GxEPD_BLACK);
-        display.setFont(&Helvetica7pt8b);
+        display.fillScreen(GxEPD_BLACK);
+        display.setTextColor(GxEPD_WHITE);
+        display.setFont(&RobotoMono_Regular6pt8b);
         display.setCursor(20, 148);
         display.print("Starting up...");
     } while (display.nextPage());
@@ -795,7 +800,7 @@ void loop() {
             drawDisplayFull();
             display.epd2.writeScreenBufferAgain();
         } else {
-            drawDisplayTargeted();
+            drawDisplayPartial();
         }
 
         lastRefreshTime = now;
